@@ -1,5 +1,16 @@
 # 更新記錄
 
+2026/10
+- **資安更新：清掉 GitHub Dependabot 的 48 筆 alert**（全是間接相依，直接相依的版本不動）
+  - `Pillow` 12.3.0 → **13.0.0**：41 筆，含 5 筆 Critical（JPEG / TIFF / FlashPix 解碼的 heap buffer overflow、Ghostscript 參數注入可導致 RCE、多幀 loader 重用過期的原生記憶體）
+  - `filelock` 3.29.7 → **4.2.4**：3 筆，`ReadWriteLock` 在 Windows 上可被預先放好的 symlink / journal 檔誘導去覆寫或刪除自己的檔案（High）
+  - `urllib3` 2.7.0 → **2.8.0**：3 筆，chunked 解碼無限迴圈、HTTPS proxy 的 TLS 設定被忽略（High）
+  - `setuptools` 83.0.0 → **84.2.1**：1 筆，Windows 上安裝舊式 wheel 時的路徑逃逸（Low）
+  - 這四個都只是間接相依，比照先前 `setuptools` 的做法用 `[tool.uv] constraint-dependencies` 拉下限、不宣告成直接相依；之後重解 lock 也不會退回有漏洞的版本
+- **`uv.lock` 整份重解到最新**（`uv lock --upgrade`），除了上面四個之外，幾個間接相依也跳了大版本：`huggingface-hub` 2.x、`polars` 2.x、`python-dateutil` 3.0、`httpx` 換成 `httpx2`
+  - 實測 YOLO 偵測、YOLO-Seg、SAM3 推論都正常
+  - lock 檔由 uv 0.13.6 寫出（`revision = 5`），已確認 uv 0.12.1 仍能讀取，**最低需求維持 uv >= 0.12**
+
 2026/9
 - **BBox / Polygon 模式下右鍵點一下可刪除游標下的標註**，不必切回 Select 模式，可 `Ctrl+Z` 還原。`cfg/system.yaml` 新增 `right_click_delete`（預設 `true`），設 `false` 則右鍵在畫布上沒有作用
 - **右鍵不再平移，平移只用中鍵**：右鍵同時負責平移與刪除時，拖曳平移沒拖開就會被當成點一下而誤刪
