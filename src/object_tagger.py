@@ -1635,6 +1635,14 @@ class MainWindow(QMainWindow):
                 f"seg 輸出時去掉了 {stats.seg_dedup} 筆與 polygon 重複的 bndbox "
                 "(label mode = all 會把同一物件同時存成兩種標註)"
             )
+        if stats.bbox_from_polygon:
+            warns.append(
+                f"有 {stats.bbox_from_polygon} 個只有 polygon 的標註已用外接框補成 bbox"
+                + (
+                    f"，另有 {stats.bbox_dedup} 個 polygon 與既有 bndbox 重複而略過"
+                    if stats.bbox_dedup else ""
+                )
+            )
         if stats.not_matched and not_match_path:
             unique_names = sorted({cn for _, cn in stats.not_matched})
             warns.append(

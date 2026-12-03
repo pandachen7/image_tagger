@@ -23,8 +23,8 @@ log = getUniqueLogger(__file__)
 # 來源當分組依據。cropped 影片的檔名是 <stem>_frame123_crop0, 兩段都要吃掉。
 _SOURCE_SUFFIX_RE = re.compile(r"(?:_frame\d+)?(?:_crop\d+)?$")
 
-# seg 輸出時, 同一物件的 bndbox 與 polygon 都會被寫進 VOC XML (label mode = all),
-# 兩者的外接框重疊到這個 IoU 以上就視為同一物件, 只保留 polygon。
+# 同一物件的 bndbox 與 polygon 都會被寫進 VOC XML (label mode = all), 兩者的外接框
+# 重疊到這個 IoU 以上就視為同一物件: seg 輸出只保留 polygon, bbox 輸出只保留 bndbox。
 _SEG_DEDUP_IOU = 0.5
 
 
@@ -40,6 +40,10 @@ class ConvertStats:
     background: int = 0
     # seg 模式下, 與 polygon 重複而被丟掉的 bndbox 筆數
     seg_dedup: int = 0
+    # bbox / obb 模式下, 沒有 bndbox 的 polygon 以外接框補成 bbox 的筆數
+    bbox_from_polygon: int = 0
+    # bbox / obb 模式下, 與既有 bndbox 重複而沒有補成 bbox 的 polygon 筆數
+    bbox_dedup: int = 0
 
 
 def source_group_key(stem: str) -> str:
@@ -288,7 +292,8 @@ class FileHandler:
         log.i(
             f"converted {total} xml files (mode={output_mode}), "
             f"背景樣本={stats.background}, 全數對不上而跳過={len(stats.unmatched_only)}, "
-            f"seg 去重={stats.seg_dedup}"
+            f"seg 去重={stats.seg_dedup}, polygon 補 bbox={stats.bbox_from_polygon}, "
+            f"bbox 去重={stats.bbox_dedup}"
         )
         return stats
 
@@ -420,6 +425,11 @@ class FileHandler:
         filename_element = root.find("filename")
         image_filename = filename_element.text if filename_element is not None else Path(xml_path).stem
 
+        # 只有 polygon 的 object (SAM3 seg 模式或手畫 polygon) 以外接框補成 bbox;
+        # label mode = all 時同一物件也另外存了 bndbox, 補了就會重複, 所以先收集
+        # 既有 bndbox, 遇到同 label 且高度重疊的 polygon 就跳過
+        bndbox_aabbs = self._bndbox_aabbs_by_label(root)
+
         objects = root.findall("object")
         for object_element in objects:
             label_name = object_element.find("name").text
@@ -437,17 +447,34 @@ class FileHandler:
                 continue
 
             bndbox_element = object_element.find("bndbox")
-            if bndbox_element is None:
-                log.w(f"Warning: No bndbox element for '{label_name}' in {xml_path}, skipping")
-                continue
-            xmin = int(bndbox_element.find("xmin").text)
-            ymin = int(bndbox_element.find("ymin").text)
-            xmax = int(bndbox_element.find("xmax").text)
-            ymax = int(bndbox_element.find("ymax").text)
+            if bndbox_element is not None:
+                xmin = int(bndbox_element.find("xmin").text)
+                ymin = int(bndbox_element.find("ymin").text)
+                xmax = int(bndbox_element.find("xmax").text)
+                ymax = int(bndbox_element.find("ymax").text)
 
-            # 讀取角度（如果存在）
-            angle_element = bndbox_element.find("angle")
-            angle = float(angle_element.text) if angle_element is not None else 0.0
+                # 讀取角度（如果存在）
+                angle_element = bndbox_element.find("angle")
+                angle = float(angle_element.text) if angle_element is not None else 0.0
+            else:
+                aabb = self._polygon_aabb(
+                    object_element.find("polygon"), img_width, img_height
+                )
+                if aabb is None:
+                    log.w(
+                        f"Warning: No usable bndbox / polygon for '{label_name}' "
+                        f"in {xml_path}, skipping"
+                    )
+                    continue
+                if any(
+                    _aabb_iou(aabb, other) >= _SEG_DEDUP_IOU
+                    for other in bndbox_aabbs.get(label_name, [])
+                ):
+                    stats.bbox_dedup += 1
+                    continue
+                xmin, ymin, xmax, ymax = aabb
+                angle = 0.0
+                stats.bbox_from_polygon += 1
 
             # 判斷是否使用 OBB 格式
             output_mode = app_state.yolo_output_mode if app_state else "bbox"
@@ -514,21 +541,70 @@ class FileHandler:
         """
         result: dict[str, list[tuple[float, float, float, float]]] = {}
         for obj in root.findall("object"):
-            polygon_element = obj.find("polygon")
-            if polygon_element is None:
-                continue
             name_element = obj.find("name")
             if name_element is None:
                 continue
-            xs, ys = [], []
-            for pt in polygon_element.findall("point"):
-                xs.append(float(pt.find("x").text))
-                ys.append(float(pt.find("y").text))
-            if len(xs) >= 3:
-                result.setdefault(name_element.text, []).append(
-                    (min(xs), min(ys), max(xs), max(ys))
-                )
+            aabb = FileHandler._polygon_aabb(obj.find("polygon"))
+            if aabb is not None:
+                result.setdefault(name_element.text, []).append(aabb)
         return result
+
+    @staticmethod
+    def _bndbox_aabbs_by_label(root) -> dict[str, list[tuple[float, float, float, float]]]:
+        """收集 XML 內每個 label 的 bndbox，供 polygon 補 bbox 時去重比對
+
+        Args:
+            root: VOC XML 的根節點
+
+        Returns:
+            dict: {label_name: [(xmin, ymin, xmax, ymax), ...]}
+        """
+        result: dict[str, list[tuple[float, float, float, float]]] = {}
+        for obj in root.findall("object"):
+            name_element = obj.find("name")
+            bndbox_element = obj.find("bndbox")
+            if name_element is None or bndbox_element is None:
+                continue
+            result.setdefault(name_element.text, []).append(
+                tuple(
+                    float(bndbox_element.find(k).text)
+                    for k in ("xmin", "ymin", "xmax", "ymax")
+                )
+            )
+        return result
+
+    @staticmethod
+    def _polygon_aabb(
+        polygon_element, img_width: float = None, img_height: float = None
+    ) -> Optional[tuple[float, float, float, float]]:
+        """polygon 的外接框 (xmin, ymin, xmax, ymax)
+
+        手畫的 polygon 頂點可能拖到影像外, 有給影像尺寸時夾回影像範圍內,
+        避免正規化後的座標超出 0~1。
+
+        Args:
+            polygon_element: VOC XML 的 <polygon> 節點, 可為 None
+            img_width: 影像寬度, None 表示不夾制
+            img_height: 影像高度, None 表示不夾制
+
+        Returns:
+            外接框; 沒有 polygon、少於 3 點或面積為 0 時回傳 None
+        """
+        if polygon_element is None:
+            return None
+        xs, ys = [], []
+        for pt in polygon_element.findall("point"):
+            xs.append(float(pt.find("x").text))
+            ys.append(float(pt.find("y").text))
+        if len(xs) < 3:
+            return None
+        xmin, ymin, xmax, ymax = min(xs), min(ys), max(xs), max(ys)
+        if img_width is not None and img_height is not None:
+            xmin, xmax = max(0.0, xmin), min(float(img_width), xmax)
+            ymin, ymax = max(0.0, ymin), min(float(img_height), ymax)
+        if xmax <= xmin or ymax <= ymin:
+            return None
+        return xmin, ymin, xmax, ymax
 
     def convert_voc_xml_to_yolo_seg_txt(
         self, xml_path, output_folder, app_state=None, stats: ConvertStats = None
