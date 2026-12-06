@@ -1,6 +1,6 @@
 # Train YOLO 對話框：選擇 dataset.yaml、設定訓練參數、執行 ultralytics 訓練並顯示進度與結果
 # 支援指定既有 .pt 來再訓練（fine-tune）或從中斷處續訓（resume）
-# 更新日期: 2026-09-10
+# 更新日期: 2026-12-06
 from __future__ import annotations
 
 import math
@@ -17,8 +17,8 @@ from PyQt6.QtWidgets import (
     QComboBox,
     QDialog,
     QFileDialog,
-    QFormLayout,
     QFrame,
+    QGridLayout,
     QGroupBox,
     QHBoxLayout,
     QLabel,
@@ -29,6 +29,7 @@ from PyQt6.QtWidgets import (
     QSpinBox,
     QTextEdit,
     QVBoxLayout,
+    QWidget,
 )
 from ruamel.yaml import YAML
 
@@ -336,6 +337,8 @@ class _TrainerThread(QThread):
             model = YOLO(self.model_info)
             self._align_task(model)
             start = time.time()
+            # 最後實際跑完的 epoch 與總輪數, 用來判斷是否 early stop
+            last_epoch = {"epoch": 0, "total": 0}
 
             def on_train_start(trainer):
                 self._save_dir = str(getattr(trainer, "save_dir", ""))
@@ -352,6 +355,11 @@ class _TrainerThread(QThread):
                 trainer 之後是 `self.stop |= ...`, 所以這裡設 True 不會被蓋掉,
                 會在當前 epoch 驗證完後跳出訓練迴圈。
                 """
+                # 記錄目前 epoch (掛這裡不會被 final_eval 多觸發的那一次灌水)
+                last_epoch["epoch"] = int(getattr(trainer, "epoch", 0)) + 1
+                last_epoch["total"] = int(
+                    getattr(trainer, "epochs", self.train_kwargs.get("epochs", 0))
+                )
                 if not self._stop:
                     return
                 try:
@@ -403,7 +411,20 @@ class _TrainerThread(QThread):
                 info["seg_map50"] = float(getattr(seg, "map50", 0) or 0)
                 info["seg_map"] = float(getattr(seg, "map", 0) or 0)
 
-            msg = "訓練已中止 (使用者停止)" if self._stop else "訓練完成"
+            # 非使用者停止、但沒跑滿 epochs = Patience 觸發 early stop
+            if not self._stop and 0 < last_epoch["epoch"] < last_epoch["total"]:
+                info["early_stop_epoch"] = last_epoch["epoch"]
+                info["total_epochs"] = last_epoch["total"]
+
+            if self._stop:
+                msg = "訓練已中止 (使用者停止)"
+            elif "early_stop_epoch" in info:
+                msg = (
+                    f"訓練完成 (Early stop: 第 {last_epoch['epoch']}/{last_epoch['total']} "
+                    "輪後 mAP 已無進步)"
+                )
+            else:
+                msg = "訓練完成"
             self.finished_train.emit(True, msg, info)
         except Exception as e:
             log.e(f"訓練錯誤: {e}")
@@ -553,7 +574,10 @@ class TrainYoloDialog(QDialog):
         sep.setFrameShadow(QFrame.Shadow.Sunken)
         model_layout.addWidget(sep)
 
-        base_form = QFormLayout()
+        # 兩欄排列 (Model Size / Version 同一列), 降低視窗高度
+        base_form = QGridLayout()
+        base_form.setColumnStretch(1, 1)
+        base_form.setColumnStretch(3, 1)
 
         self.task_combo = QComboBox()
         self.task_combo.addItem("Object Detection — bbox 偵測", "detect")
@@ -563,24 +587,30 @@ class TrainYoloDialog(QDialog):
             "Detect: 一般物件偵測 (bbox)\n"
             "Segment: 多邊形分割 (需要 seg 模型權重)"
         )
-        base_form.addRow("Task:", self.task_combo)
+        base_form.addWidget(QLabel("Task:"), 0, 0)
+        base_form.addWidget(self.task_combo, 0, 1, 1, 3)
 
         self.size_combo = QComboBox()
         for size, desc in self.MODEL_SIZES:
             self.size_combo.addItem(f"{size} — {desc}", size)
         self.size_combo.setToolTip("模型規模越大越準確但越慢、越吃 VRAM")
-        base_form.addRow("Model Size:", self.size_combo)
+        base_form.addWidget(QLabel("Model Size:"), 1, 0)
+        base_form.addWidget(self.size_combo, 1, 1)
 
         self.version_edit = QLineEdit()
         self.version_edit.setToolTip(
             "YOLO 版本前綴 (例如 yolo26 / yolov8 / yolo12)\n"
             "會組合成 <version><size>[-seg].pt"
         )
-        base_form.addRow("Version:", self.version_edit)
+        # 與 Model Size 同列, 避免被長文字的 combo 擠到看不見
+        self.version_edit.setMinimumWidth(100)
+        base_form.addWidget(QLabel("Version:"), 1, 2)
+        base_form.addWidget(self.version_edit, 1, 3)
 
         self.model_info_label = QLabel()
         self.model_info_label.setStyleSheet("color: gray; font-size: 11px;")
-        base_form.addRow(self.model_info_label)
+        self.model_info_label.setWordWrap(True)
+        base_form.addWidget(self.model_info_label, 2, 0, 1, 4)
         # 自動更新顯示的最終模型檔名
         self.task_combo.currentIndexChanged.connect(self._update_model_info_label)
         self.size_combo.currentIndexChanged.connect(self._update_model_info_label)
@@ -592,7 +622,10 @@ class TrainYoloDialog(QDialog):
 
         # === 訓練參數 ===
         param_group = QGroupBox("訓練參數")
-        param_layout = QFormLayout()
+        # 兩欄排列 (label, 欄位, label, 欄位), 降低視窗高度
+        param_layout = QGridLayout()
+        param_layout.setColumnStretch(1, 1)
+        param_layout.setColumnStretch(3, 1)
 
         self.epochs_spin = QSpinBox()
         self.epochs_spin.setRange(1, 5000)
@@ -605,14 +638,14 @@ class TrainYoloDialog(QDialog):
             "• 資料集越小 / 類別越多，需要的輪數越多\n"
             "註: Resume 模式下此欄無效，輪數沿用原訓練的 args.yaml"
         )
-        param_layout.addRow("Epochs:", self.epochs_spin)
+        self._add_grid_field(param_layout, 0, 0, "Epochs:", self.epochs_spin)
 
         self.batch_spin = QSpinBox()
         self.batch_spin.setRange(-1, 512)
         self.batch_spin.setToolTip(
             "每批次圖片數。VRAM 不足時降低；-1 = 自動偵測最大可用 batch"
         )
-        param_layout.addRow("Batch:", self.batch_spin)
+        self._add_grid_field(param_layout, 0, 1, "Batch:", self.batch_spin)
 
         self.imgsz_spin = QSpinBox()
         self.imgsz_spin.setRange(160, 2048)
@@ -620,27 +653,27 @@ class TrainYoloDialog(QDialog):
         self.imgsz_spin.setToolTip(
             "輸入影像解析度 (px)。常見 320 / 640 / 1280，越大越準但越慢"
         )
-        param_layout.addRow("Image Size:", self.imgsz_spin)
+        self._add_grid_field(param_layout, 1, 0, "Image Size:", self.imgsz_spin)
 
         self.patience_spin = QSpinBox()
         self.patience_spin.setRange(0, 1000)
         self.patience_spin.setToolTip(
             "early stopping: 連續 N 個 epoch 無改善則停止；0 = 關閉"
         )
-        param_layout.addRow("Patience:", self.patience_spin)
+        self._add_grid_field(param_layout, 1, 1, "Patience:", self.patience_spin)
 
         self.device_edit = QLineEdit()
         self.device_edit.setToolTip(
             "訓練裝置: 0 = 第一張 GPU；cpu = CPU；0,1 = 多 GPU"
         )
-        param_layout.addRow("Device:", self.device_edit)
+        self._add_grid_field(param_layout, 2, 0, "Device:", self.device_edit)
 
         self.save_period_spin = QSpinBox()
         self.save_period_spin.setRange(-1, 1000)
         self.save_period_spin.setToolTip(
             "每 N 個 epoch 額外存一次 checkpoint；-1 = 關閉。長時間訓練建議開啟"
         )
-        param_layout.addRow("Save Period:", self.save_period_spin)
+        self._add_grid_field(param_layout, 2, 1, "Save Period:", self.save_period_spin)
 
         self.name_edit = QLineEdit()
         self.name_edit.setPlaceholderText(
@@ -649,7 +682,8 @@ class TrainYoloDialog(QDialog):
         self.name_edit.setToolTip(
             "輸出資料夾名稱，結果存於 runs/<task>/<name>/（每次訓練不會持久化）"
         )
-        param_layout.addRow("Name:", self.name_edit)
+        param_layout.addWidget(QLabel("Name:"), 3, 0)
+        param_layout.addWidget(self.name_edit, 3, 1, 1, 3)
 
         param_group.setLayout(param_layout)
         main_layout.addWidget(param_group)
@@ -708,6 +742,22 @@ class TrainYoloDialog(QDialog):
         self._update_resume_state()
 
     # === Helpers ===
+
+    @staticmethod
+    def _add_grid_field(
+        layout: QGridLayout, row: int, col: int, label: str, widget: QWidget
+    ) -> None:
+        """在兩欄式 grid 的 (row, col) 位置放入 label + 欄位
+
+        Args:
+            layout: 目標 QGridLayout (每個邏輯欄佔 2 個 grid column)
+            row: 列索引
+            col: 邏輯欄索引 (0 = 左欄, 1 = 右欄)
+            label: 欄位標籤文字
+            widget: 欄位元件
+        """
+        layout.addWidget(QLabel(label), row, col * 2)
+        layout.addWidget(widget, row, col * 2 + 1)
 
     @staticmethod
     def _autodiscover_yaml(folder: str) -> str:
@@ -1032,6 +1082,10 @@ class TrainYoloDialog(QDialog):
         self.status_label.setText(message)
 
         if success:
+            # 正常完成或 early stop 都算訓練完畢, 進度條補滿, 避免被誤認為沒訓練完
+            # (使用者手動停止則保留實際進度)
+            if self._thread and not self._thread._stop:
+                self.progress_bar.setValue(self.progress_bar.maximum())
             lines = [message]
             if save_dir:
                 lines.append(f"  輸出資料夾: {save_dir}")
