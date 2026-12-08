@@ -52,18 +52,13 @@ explicit = true
 [dependency-groups]
 dev = ["ruff==0.16.4"]
 
-# 以下皆為間接相依的安全下限, 本專案不直接 import, 故用 constraint 拉下限,
-# 不把它們宣告成直接相依 (Dependabot alerts, 2026-10-27 整理):
-# - setuptools: CVE-2026-59890 (Moderate) 需 >=83.0.0; Windows path escape (Low) 需 >=84.1.0。由 torch 帶入
-# - pillow: <13.0.0 有 41 筆 (含 5 筆 Critical: JPEG/TIFF/FPX heap overflow, Ghostscript 參數注入)。
-#   由 ultralytics / matplotlib / torchvision 帶入
-# - filelock: <=4.2.0 的 ReadWriteLock 在 Windows 有 symlink / oplock 問題 (High)。由 torch / huggingface-hub 帶入
-# - urllib3: <2.8.0 有 chunked 解碼無限迴圈、HTTPS proxy TLS 設定被忽略 (High)。由 requests 帶入
+# 間接相依的資安下限 (修補 Dependabot alert, 細節見 docs/changelog.md)。
+# 本專案不直接 import 它們, 故用 constraint 拉下限, 不宣告成直接相依
 [tool.uv]
 constraint-dependencies = [
     "setuptools>=84.1.0",
     "pillow>=13.0.0",
-    "filelock>=4.2.1",
+    "filelock>=4.3.0",
     "urllib3>=2.8.0",
 ]
 

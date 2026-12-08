@@ -1,5 +1,12 @@
 # 更新記錄
 
+2026/12
+- **資安更新：`filelock` 4.2.4 → 4.3.3**：2026-12-04 公告約 30 筆，`< 4.3.0` 幾乎全中（Medium 5 筆，其餘 Low）
+  - 內容是 soft lock 讓兩個程序同時持有同一把鎖、`ReadWriteLock` 因目錄被替換而覆寫或刪除不相關的檔案、Windows oplock 讓 acquire 的 timeout 失效、async lock 的 release 被卡住等
+  - 都需要本機其他使用者能寫入 lock 所在目錄才能利用，對單機標註工具的實際風險不高
+  - constraint 下限 `>=4.2.1` 改為 `>=4.3.0`，只用 `uv lock --upgrade-package filelock` 升級這一個套件，其他相依不動
+  - 實測 YOLO 偵測、YOLO-Seg、SAM3 推論都正常
+
 2026/10
 - **資安更新：清掉 GitHub Dependabot 的 48 筆 alert**（全是間接相依，直接相依的版本不動）
   - `Pillow` 12.3.0 → **13.0.0**：41 筆，含 5 筆 Critical（JPEG / TIFF / FlashPix 解碼的 heap buffer overflow、Ghostscript 參數注入可導致 RCE、多幀 loader 重用過期的原生記憶體）
